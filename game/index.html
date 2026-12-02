@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NEON SEVER — cut the light</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #0a0618; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: "Segoe UI", system-ui, sans-serif; }
+  #wrap { position: relative; width: 720px; height: 960px; }
+  canvas { display: block; width: 720px; height: 960px; background: #0a0618; border-radius: 18px;
+           box-shadow: 0 0 60px rgba(0, 229, 255, .25), 0 0 120px rgba(255, 0, 128, .12); }
+  #hint { position: absolute; left: 0; right: 0; bottom: -42px; text-align: center;
+          color: #8f86b8; font-size: 15px; letter-spacing: .04em; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="720" height="960"></canvas>
+  <div id="hint">TAP / SPACE — reverse the blade &nbsp;·&nbsp; cut the seam &nbsp;·&nbsp; protect the core</div>
+</div>
+<script>
+'use strict';
+/* NEON SEVER — built from ONE prompt:
+   "Build a tiny 2D game in one HTML file: a laser blade spins around a glowing
+   core, tap to reverse its spin and slice incoming geometric bosses at their
+   glowing weak seams, protect the core for 40 seconds, 3 lives, combos multiply
+   the score, neon cyan and magenta on dark, HUD showing score, combo, lives
+   and timer, with a title screen and win/lose screens."
+   Deterministic by construction: fixed 1/60 s timestep, a fixed boss spawn
+   table (zero RNG in gameplay), a fixed blade rate, and an autoplay feedback
+   controller that steers the blade toward the most dangerous boss's seam, so
+   every run plays identically. */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 720, H = 960;
+const CX = W / 2, CY = H / 2;          // the core sits dead centre
+const CORE_R = 52;                     // core radius
+const BLADE_R = 330;                   // blade reach (spawn circle)
+const OMEGA = 2.8;                     // blade angular velocity (rad/s)
+const DT = 1 / 60;
+const GAME_TIME = 40;
+
+// ---- deterministic helpers (visuals only) ----
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261202); // fixed seed: same starfield every run
+const stars = [];
+for (let i = 0; i < 130; i++) stars.push({ x: rng() * W, y: rng() * H, r: rng() * 1.8 + .4, tw: rng() * 6.28 });
+
+// ---- the boss spawn table: fixed, zero RNG. angle via the golden angle so
+//      spawns spread evenly around the circle; type cycles 4 shapes. ----
+const BOSS_TYPES = [
+  { sides: 3, r: 30, color: '#ff2d78', glow: '#ff2d78' },
+  { sides: 4, r: 34, color: '#b537f2', glow: '#b537f2' },
+  { sides: 5, r: 36, color: '#ff9f1c', glow: '#ff9f1c' },
+  { sides: 6, r: 38, color: '#00e5ff', glow: '#00e5ff' },
+];
+const SPAWNS = [];
+for (let i = 0; i < 28; i++) {
+  const ang = ((i * 137.508) % 360) * Math.PI / 180;   // golden-angle spread
+  const type = BOSS_TYPES[i % 4];
+  SPAWNS.push({
+    t: 1.0 + i * 1.4,                    // spawn time (s); last at 38.8 s
+    angle: ang,
+    type,
+    speed: 26 + i * 0.5,                 // inward drift, 26 -> ~40 px/s
+    seam: 0,                             // seam is radial: it points at the core
+  });
+}
+
+const state = {
+  mode: 'title',        // title | playing | win | lose
+  bladeAngle: -Math.PI / 2,  // blade starts pointing up
+  bladeDir: 1,          // +1 spins CCW (screen), -1 reverses
+  lives: 3, score: 0, combo: 0, bestCombo: 0, cuts: 0, perfects: 0,
+  timeLeft: GAME_TIME, elapsed: 0,
+  bosses: [], spawnIdx: 0,
+  shards: [], pops: [], trail: [], rings: [],
+  flash: 0, shake: 0, comboPop: 0,
+  lastCutAt: -99,
+};
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.get('autoplay') === '1';
+window.__gameState = state; // playtest + capture poll this
+
+function wrapAngle(a) {
+  while (a > Math.PI) a -= 2 * Math.PI;
+  while (a < -Math.PI) a += 2 * Math.PI;
+  return a;
+}
+function bossPos(b) {
+  return { x: CX + Math.cos(b.angle) * b.r, y: CY + Math.sin(b.angle) * b.r };
+}
+function spawnBoss(s) {
+  state.bosses.push({
+    angle: s.angle, r: BLADE_R, type: s.type, speed: s.speed,
+    born: state.elapsed, bladeInside: false, pulse: 0,
+  });
+}
+function start() {
+  state.mode = 'playing';
+  state.bladeAngle = -Math.PI / 2; state.bladeDir = 1;
+  state.lives = 3; state.score = 0; state.combo = 0; state.bestCombo = 0;
+  state.cuts = 0; state.perfects = 0;
+  state.timeLeft = GAME_TIME; state.elapsed = 0;
+  state.bosses = []; state.spawnIdx = 0;
+  state.shards = []; state.pops = []; state.trail = []; state.rings = [];
+  state.flash = 0; state.shake = 0; state.comboPop = 0; state.lastCutAt = -99;
+}
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * 6.283 + state.elapsed * 3;
+    const sp = (speed || 140) * (0.4 + (i % 5) * 0.25);
+    state.shards.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.8, max: 0.8, color, size: 3 + (i % 3) * 2 });
+  }
+}
+function cutBoss(b, perfect) {
+  const p = bossPos(b);
+  const gained = 100 * (state.combo + 1) * (perfect ? 2 : 1);
+  state.combo += 1;
+  state.bestCombo = Math.max(state.bestCombo, state.combo);
+  state.cuts += 1;
+  if (perfect) state.perfects += 1;
+  state.score += gained;
+  state.lastCutAt = state.elapsed;
+  state.comboPop = 0.6;
+  state.flash = Math.max(state.flash, 0.18);
+  burst(p.x, p.y, b.type.color, perfect ? 44 : 30, perfect ? 220 : 160);
+  burst(p.x, p.y, '#eafcff', 12, 90);
+  state.rings.push({ x: p.x, y: p.y, r: 8, life: 0.45, max: 0.45, color: b.type.color });
+  state.pops.push({
+    x: Math.max(90, Math.min(W - 90, p.x)), y: p.y - 20, life: 1.1, max: 1.1,
+    text: (perfect ? 'PERFECT +' : '+') + gained + (state.combo > 1 ? '  ×' + state.combo : ''),
+    color: perfect ? '#ffc53d' : '#eafcff',
+  });
+  state.bosses.splice(state.bosses.indexOf(b), 1);
+}
+function coreHit(b) {
+  const p = bossPos(b);
+  state.lives -= 1;
+  state.combo = 0;
+  state.shake = 0.5; state.flash = 0.4;
+  burst(p.x, p.y, '#ff2d78', 34, 200);
+  burst(CX, CY, '#ff5d7a', 26, 160);
+  state.rings.push({ x: CX, y: CY, r: CORE_R, life: 0.5, max: 0.5, color: '#ff2d78' });
+  state.bosses.splice(state.bosses.indexOf(b), 1);
+  if (state.lives <= 0) state.mode = 'lose';
+}
+function reverseBlade() {
+  state.bladeDir *= -1;
+  // a tiny spark at the tip when the blade reverses — the tap reads on screen
+  const tx = CX + Math.cos(state.bladeAngle) * BLADE_R;
+  const ty = CY + Math.sin(state.bladeAngle) * BLADE_R;
+  burst(tx, ty, '#00e5ff', 6, 70);
+}
+
+addEventListener('keydown', (e) => {
+  if (e.key === ' ' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    if (state.mode === 'playing') reverseBlade();
+    e.preventDefault();
+  }
+  if (e.key === 'Enter' && (state.mode === 'title' || state.mode === 'win' || state.mode === 'lose')) start();
+  if ((e.key === 'r' || e.key === 'R') && (state.mode === 'win' || state.mode === 'lose')) start();
+});
+addEventListener('pointerdown', () => { if (state.mode === 'playing') reverseBlade(); });
+
+// ---- autoplay: steer the blade toward the most dangerous boss's seam ----
+// The most dangerous boss is the one closest to the core that is still alive.
+// The blade reverses only when it is moving AWAY from that boss's angle and
+// the gap is wider than a small deadband, so it tracks instead of jittering.
+function autoplayStep() {
+  if (state.bosses.length === 0) return;
+  let target = state.bosses[0];
+  for (const b of state.bosses) if (b.r < target.r) target = b;
+  const diff = wrapAngle(target.angle - state.bladeAngle);
+  if (Math.abs(diff) > 0.12 && Math.sign(diff) !== state.bladeDir) reverseBlade();
+}
+
+function step() {
+  if (state.mode !== 'playing') return;
+  state.elapsed += DT;
+  state.timeLeft -= DT;
+  if (state.timeLeft <= 0) { state.timeLeft = 0; state.mode = 'win'; return; }
+  // spawn on the fixed table
+  while (state.spawnIdx < SPAWNS.length && SPAWNS[state.spawnIdx].t <= state.elapsed) {
+    spawnBoss(SPAWNS[state.spawnIdx]); state.spawnIdx++;
+  }
+  // autoplay steers before the blade moves, same as a human tap
+  if (AUTOPLAY) autoplayStep();
+  state.bladeAngle = wrapAngle(state.bladeAngle + state.bladeDir * OMEGA * DT);
+  // blade-tip trail (fades in ~1 s so it never muddies)
+  const tipX = CX + Math.cos(state.bladeAngle) * BLADE_R;
+  const tipY = CY + Math.sin(state.bladeAngle) * BLADE_R;
+  state.trail.push({ x: tipX, y: tipY });
+  if (state.trail.length > 40) state.trail.shift();
+  // combo decay: 3 s without a cut resets the chain
+  if (state.combo > 0 && state.elapsed - state.lastCutAt > 3.0) state.combo = 0;
+  // bosses drift in; the blade cuts on contact; a boss that reaches the core hits it
+  for (const b of [...state.bosses]) {
+    b.r -= b.speed * DT;
+    b.pulse += DT;
+    const p = bossPos(b);
+    const half = Math.asin(Math.min(0.99, b.type.r / Math.max(b.r, b.type.r + 1)));
+    const dAng = wrapAngle(state.bladeAngle - b.angle);
+    const inside = Math.abs(dAng) < half && b.r <= BLADE_R + b.type.r;
+    if (inside && !b.bladeInside) {
+      // the blade just entered the boss: a cut along its glowing seam
+      const perfect = Math.abs(dAng) < 0.05;
+      cutBoss(b, perfect);
+      continue;
+    }
+    b.bladeInside = inside;
+    if (b.r <= CORE_R + b.type.r * 0.5) coreHit(b);
+  }
+  // particles, popups, rings, flashes decay
+  for (const s of state.shards) { s.x += s.vx * DT; s.y += s.vy * DT; s.vx *= 0.98; s.vy *= 0.98; s.life -= DT; }
+  state.shards = state.shards.filter((s) => s.life > 0);
+  for (const p of state.pops) { p.y -= 34 * DT; p.life -= DT; }
+  state.pops = state.pops.filter((p) => p.life > 0);
+  for (const r of state.rings) { r.r += 260 * DT; r.life -= DT; }
+  state.rings = state.rings.filter((r) => r.life > 0);
+  if (state.flash > 0) state.flash -= DT;
+  if (state.shake > 0) state.shake -= DT;
+  if (state.comboPop > 0) state.comboPop -= DT;
+}
+
+function poly(x, y, r, sides, rot) {
+  ctx.beginPath();
+  for (let i = 0; i < sides; i++) {
+    const a = rot + (i / sides) * 6.283;
+    const px = x + Math.cos(a) * r, py = y + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+function drawBoss(b) {
+  const p = bossPos(b);
+  const danger = b.r < CORE_R + 90; // close to the core: pulse red
+  const pulse = 1 + 0.06 * Math.sin(b.pulse * 6);
+  const r = b.type.r * pulse;
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  // body: dark fill + neon outline
+  ctx.shadowColor = b.type.color; ctx.shadowBlur = 18;
+  poly(0, 0, r, b.type.sides, b.angle + Math.PI / 2);
+  ctx.fillStyle = 'rgba(12,6,26,.92)'; ctx.fill();
+  ctx.strokeStyle = danger ? '#ff5d7a' : b.type.color; ctx.lineWidth = 4; ctx.stroke();
+  // the glowing weak seam: a bright line through the boss, radial (points at
+  // the core) — the blade cuts along it. Unmissable: thick, cyan, glowing.
+  ctx.rotate(-b.angle); // seam runs along the radial direction
+  ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 16;
+  ctx.strokeStyle = '#eafcff'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(-r * 0.95, 0); ctx.lineTo(r * 0.95, 0); ctx.stroke();
+  ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(-r * 0.95, 0); ctx.lineTo(r * 0.95, 0); ctx.stroke();
+  ctx.restore();
+}
+function drawBlade() {
+  const tipX = CX + Math.cos(state.bladeAngle) * BLADE_R;
+  const tipY = CY + Math.sin(state.bladeAngle) * BLADE_R;
+  // fading tip trail (the Spirograph — short-lived so it stays clean)
+  ctx.save();
+  for (let i = 0; i < state.trail.length; i++) {
+    const t = state.trail[i];
+    ctx.globalAlpha = (i / state.trail.length) * 0.45;
+    ctx.fillStyle = '#00e5ff';
+    ctx.beginPath(); ctx.arc(t.x, t.y, 2 + (i / state.trail.length) * 4, 0, 6.283); ctx.fill();
+  }
+  ctx.restore();
+  // the blade: a bright cyan line, core to tip, with glow
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 26;
+  ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.moveTo(CX, CY); ctx.lineTo(tipX, tipY); ctx.stroke();
+  ctx.shadowBlur = 10;
+  ctx.strokeStyle = '#eafcff'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(CX, CY); ctx.lineTo(tipX, tipY); ctx.stroke();
+  // tip flare
+  ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 30;
+  ctx.fillStyle = '#eafcff';
+  ctx.beginPath(); ctx.arc(tipX, tipY, 9, 0, 6.283); ctx.fill();
+  ctx.restore();
+}
+function drawCore() {
+  const pulse = 1 + 0.05 * Math.sin(state.elapsed * 4);
+  ctx.save();
+  ctx.translate(CX, CY);
+  // outer glow ring
+  ctx.shadowColor = '#ff2d78'; ctx.shadowBlur = 34;
+  ctx.strokeStyle = '#ff2d78'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.arc(0, 0, CORE_R * pulse, 0, 6.283); ctx.stroke();
+  // inner swirl
+  ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 22;
+  ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, CORE_R * 0.62 * pulse, state.elapsed * 1.8, state.elapsed * 1.8 + 4.4); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, CORE_R * 0.38 * pulse, -state.elapsed * 2.4, -state.elapsed * 2.4 + 4.0); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#eafcff';
+  ctx.beginPath(); ctx.arc(0, 0, 7, 0, 6.283); ctx.fill();
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,6,24,.72)'; ctx.fillRect(0, 0, W, 86);
+  ctx.fillStyle = '#00e5ff'; ctx.font = 'bold 30px "Segoe UI", sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('NEON SEVER', 22, 38);
+  ctx.fillStyle = '#c9b8ff'; ctx.font = '22px "Segoe UI", sans-serif';
+  ctx.fillText(`CUTS ${state.cuts}`, 22, 70);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = state.timeLeft < 10 ? '#ff5d7a' : '#eafcff';
+  ctx.font = 'bold 34px "Segoe UI", sans-serif';
+  ctx.fillText(`${Math.ceil(state.timeLeft)}s`, W - 22, 40);
+  ctx.fillStyle = '#ffc53d'; ctx.font = 'bold 24px "Segoe UI", sans-serif';
+  ctx.fillText(`SCORE ${state.score}`, W - 22, 70);
+  // combo badge (pops when it climbs)
+  if (state.combo > 1) {
+    const s = 1 + state.comboPop * 0.6;
+    ctx.save();
+    ctx.translate(W / 2, 118); ctx.scale(s, s);
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#ffc53d'; ctx.shadowBlur = 18;
+    ctx.fillStyle = '#ffc53d'; ctx.font = 'bold 34px "Segoe UI", sans-serif';
+    ctx.fillText(`COMBO ×${state.combo}`, 0, 0);
+    ctx.restore();
+  }
+  // lives (hearts, top-left under the title)
+  for (let i = 0; i < 3; i++) {
+    ctx.save();
+    ctx.translate(34 + i * 36, 108);
+    ctx.fillStyle = i < state.lives ? '#ff2d78' : 'rgba(255,255,255,.18)';
+    ctx.shadowColor = i < state.lives ? '#ff2d78' : 'transparent'; ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.moveTo(0, 8);
+    ctx.bezierCurveTo(-12, -4, -7, -14, 0, -6);
+    ctx.bezierCurveTo(7, -14, 12, -4, 0, 8);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+function panel(title, lines, accent) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,4,20,.82)';
+  ctx.strokeStyle = accent; ctx.lineWidth = 3; ctx.shadowColor = accent; ctx.shadowBlur = 24;
+  const pw = 560, ph = 320, px = (W - pw) / 2, py = (H - ph) / 2 - 40;
+  ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 22); ctx.fill(); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = accent; ctx.font = 'bold 52px "Segoe UI", sans-serif';
+  ctx.fillText(title, W / 2, py + 76);
+  ctx.fillStyle = '#eafcff'; ctx.font = '25px "Segoe UI", sans-serif';
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, py + 136 + i * 40));
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,4,20,.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+  panel('NEON SEVER', ['Cut the light. Protect the core.', 'TAP to reverse the blade — slice the seam.', '40 seconds  ·  3 lives  ·  combos pay'], '#00e5ff');
+  ctx.save(); ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffc53d'; ctx.font = 'bold 30px "Segoe UI", sans-serif';
+  const blink = Math.floor(state.elapsed * 2) % 2 === 0;
+  if (blink) ctx.fillText('PRESS ENTER TO START', W / 2, H / 2 + 200);
+  ctx.restore();
+}
+function drawEnd(won) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,4,20,.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+  if (won) panel('⚡ CORE SAVED!', [`${state.cuts} bosses severed  ·  best combo ×${state.bestCombo}`, `Score ${state.score}  ·  ${state.perfects} perfect cut${state.perfects === 1 ? '' : 's'}`, 'Press R to sever again'], '#00e5ff');
+  else panel('CORE BREACHED', ['A boss slipped past the blade.', `${state.cuts} bosses severed  ·  Score ${state.score}`, 'Press R to try again'], '#ff2d78');
+}
+function draw() {
+  ctx.save();
+  if (state.shake > 0) {
+    const m = state.shake * 14;
+    ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+  }
+  ctx.clearRect(-20, -20, W + 40, H + 40);
+  // background: deep violet + deterministic starfield
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#12082e'); g.addColorStop(0.55, '#0a0618'); g.addColorStop(1, '#160a2e');
+  ctx.fillStyle = g; ctx.fillRect(-20, -20, W + 40, H + 40);
+  ctx.save();
+  for (const s of stars) {
+    ctx.globalAlpha = 0.3 + 0.25 * Math.sin(state.elapsed * 2 + s.tw);
+    ctx.fillStyle = '#bfe9ff'; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.283); ctx.fill();
+  }
+  ctx.restore();
+  // faint range ring at the blade's reach
+  ctx.save();
+  ctx.strokeStyle = 'rgba(0,229,255,.12)'; ctx.lineWidth = 2;
+  ctx.setLineDash([4, 10]);
+  ctx.beginPath(); ctx.arc(CX, CY, BLADE_R, 0, 6.283); ctx.stroke();
+  ctx.restore();
+  if (state.mode === 'title') {
+    // attract-mode backdrop: core + blade idle-spin behind the title panel
+    state.bladeAngle = wrapAngle(state.bladeAngle + 0.6 * DT);
+    drawBlade();
+    drawCore();
+  }
+  if (state.mode !== 'title') {
+    for (const b of state.bosses) drawBoss(b);
+    drawBlade();
+    drawCore();
+    // shards
+    for (const s of state.shards) {
+      ctx.globalAlpha = Math.max(0, s.life / s.max);
+      ctx.fillStyle = s.color;
+      ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(s.life * 6);
+      ctx.fillRect(-s.size / 2, -s.size / 2, s.size, s.size * 0.6);
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+    // shockwave rings
+    for (const r of state.rings) {
+      ctx.globalAlpha = Math.max(0, r.life / r.max) * 0.8;
+      ctx.strokeStyle = r.color; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 6.283); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    // score popups
+    ctx.save(); ctx.textAlign = 'center';
+    for (const p of state.pops) {
+      ctx.globalAlpha = Math.max(0, p.life / p.max);
+      ctx.fillStyle = p.color; ctx.font = 'bold 28px "Segoe UI", sans-serif';
+      ctx.fillText(p.text, p.x, p.y);
+    }
+    ctx.restore();
+  }
+  drawHUD();
+  if (state.mode === 'title') drawTitle();
+  if (state.mode === 'win') drawEnd(true);
+  if (state.mode === 'lose') drawEnd(false);
+  if (state.flash > 0) { ctx.fillStyle = `rgba(0,229,255,${state.flash * 0.4})`; ctx.fillRect(-20, -20, W + 40, H + 40); }
+  ctx.restore();
+}
+
+// fixed-timestep loop (deterministic autoplay regardless of frame rate)
+let acc = 0, last = performance.now();
+function frame(now) {
+  acc += Math.min(0.1, (now - last) / 1000); last = now;
+  while (acc >= DT) { if (state.mode === 'title') state.elapsed += DT; step(); acc -= DT; }
+  draw();
+  requestAnimationFrame(frame);
+}
+if (AUTOPLAY) { start(); state.elapsed = 0; }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
