@@ -169,7 +169,12 @@ addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (state.mode === 'title' || state.mode === 'win' || state.mode === 'lose')) start();
   if ((e.key === 'r' || e.key === 'R') && (state.mode === 'win' || state.mode === 'lose')) start();
 });
-addEventListener('pointerdown', () => { if (state.mode === 'playing') reverseBlade(); });
+addEventListener('pointerdown', () => {
+  // Touch: a tap starts from the title screen and restarts after a win/lose,
+  // mirroring Enter/R — without this a phone viewer can never leave the title.
+  if (state.mode === 'title' || state.mode === 'win' || state.mode === 'lose') start();
+  else if (state.mode === 'playing') reverseBlade();
+});
 
 // ---- autoplay: steer the blade toward the most dangerous boss's seam ----
 // The most dangerous boss is the one closest to the core that is still alive.
